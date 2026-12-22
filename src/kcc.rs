@@ -626,16 +626,23 @@ fn step_up(
     let mut hit = cast_move(cast_dir * cast_len, move_and_slide, ctx);
 
     // Moving slowly, a frame's advance never carries the body past the skin gap onto the step
-    // (or only onto its edge, a slanted contact): step onto its top a little further on, in the
-    // space the ledge check just cleared.
-    if !hit.is_some_and(|h| h.normal1.y >= ctx.cfg.min_walk_cos) {
+    // (or only onto its edge, a slanted contact), and a frame's advance that ends at the riser's
+    // face leaves the body short of its top, back down on the floor it lifted from: step onto
+    // its top a little further on, in the space the ledge check just cleared. Without it a run
+    // whose frame ended at a riser's face stopped dead there and set off again from rest.
+    let walkable = |h: &MoveHitData| h.normal1.y >= ctx.cfg.min_walk_cos;
+    let back_down = |h: &MoveHitData| h.distance >= cast_len - ctx.cfg.move_and_slide.skin_width;
+    let short = hit.as_ref().is_some_and(|h| walkable(h) && back_down(h));
+    if !hit.as_ref().is_some_and(walkable) || short {
         let ahead =
             original_velocity.with_y(0.0).normalize_or_zero() * ctx.cfg.min_step_ledge_space * 0.5;
         if ahead != Vec3::ZERO {
             let here = ctx.transform.translation;
             ctx.transform.translation += ahead;
             let top = cast_move(cast_dir * cast_len, move_and_slide, ctx);
-            if top.is_some_and(|t| t.normal1.y >= ctx.cfg.min_walk_cos) {
+            // Short of the top, the nudge counts only where it finds the top: not a free
+            // stride on the floor.
+            if top.as_ref().is_some_and(|t| walkable(t) && !(short && back_down(t))) {
                 hit = top;
             } else {
                 ctx.transform.translation = here;
