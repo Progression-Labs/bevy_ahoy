@@ -1466,7 +1466,9 @@ fn handle_climbdown(
     let Some(climbdown_time) = ctx.input.climbdown.clone() else {
         return;
     };
-    if climbdown_time.elapsed() > ctx.cfg.mantle_input_buffer {
+    // As long as the edge lets a body backing off over it (`keep_off_edge`): shorter, one let over
+    // fell past the ledge.
+    if climbdown_time.elapsed() > ctx.cfg.climbdown_input_buffer {
         return;
     }
     let original_position = ctx.transform.translation;
