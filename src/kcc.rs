@@ -616,6 +616,10 @@ fn step_move(time: &Time, move_and_slide: &EnvironmentMoveAndSlide, ctx: &mut Ct
 /// How many lifts a step is tried at: the full `step_size`, then halves of it.
 const STEP_LIFTS: usize = 4;
 
+/// Within this much of the skin's width off a wall a body is at its face (m), and within this
+/// much of the height it was lifted from it is back on the floor it left.
+const AT_FACE: f32 = 0.005;
+
 /// One try at a step: up by `lift` (or to what is overhead), forward, down onto what is there.
 /// False when there is no room to stand ahead or nothing walkable to land on; the caller puts
 /// the body back.
@@ -626,6 +630,13 @@ fn step_up(
     lift: f32,
     original_velocity: Vec3,
 ) -> bool {
+    let at_face = cast_move(
+        original_velocity.with_y(0.0) * time.delta_secs(),
+        move_and_slide,
+        ctx,
+    )
+    .is_some_and(|h| h.distance <= AT_FACE);
+
     let cast_dir = Dir3::Y;
     let cast_len = lift;
 
@@ -652,15 +663,19 @@ fn step_up(
 
     // Moving slowly, a frame's advance never carries the body past the skin gap onto the step
     // (or only onto its edge, a slanted contact): step onto its top a little further on, in the
-    // space the ledge check just cleared.
-    if !hit.is_some_and(|h| h.normal1.y >= ctx.cfg.min_walk_cos) {
+    // space the ledge check just cleared. A body that was at the riser's face all along and comes
+    // down on the floor it left is as short of the step, and would be next tick too: at 0.9 m/s a
+    // 60 Hz tick is 15 mm, the skin's width.
+    let onto = |h: MoveHitData| h.normal1.y >= ctx.cfg.min_walk_cos;
+    let floor_it_left = |h: MoveHitData| at_face && h.distance > dist - AT_FACE;
+    if !hit.is_some_and(|h| onto(h) && !floor_it_left(h)) {
         let ahead =
             original_velocity.with_y(0.0).normalize_or_zero() * ctx.cfg.min_step_ledge_space * 0.5;
         if ahead != Vec3::ZERO {
             let here = ctx.transform.translation;
             ctx.transform.translation += ahead;
             let top = cast_move(cast_dir * cast_len, move_and_slide, ctx);
-            if top.is_some_and(|t| t.normal1.y >= ctx.cfg.min_walk_cos) {
+            if top.is_some_and(|t| onto(t) && !floor_it_left(t)) {
                 hit = top;
             } else {
                 ctx.transform.translation = here;
