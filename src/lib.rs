@@ -485,6 +485,8 @@ impl Default for CharacterControllerState {
 #[derive(Clone, Reflect, Debug)]
 pub struct MantleState {
     pub height_left: f32,
+    /// The normal of the wall whose ledge is held: in a corner another may be nearer.
+    pub wall_normal: Dir3,
 }
 
 fn max_stopwatch() -> Stopwatch {

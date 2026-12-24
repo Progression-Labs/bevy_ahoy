@@ -791,11 +791,12 @@ fn handle_mantle_movement(
     ctx.velocity.0 = Vec3::ZERO;
 
     let Some((_wall_point, wall_normal)) =
-        closest_wall_normal(ctx.cfg.max_ledge_grab_distance, move_and_slide, ctx)
+        held_wall_normal(mantle_state.wall_normal, move_and_slide, ctx)
     else {
-        // Stop mantling if there is no wall close enough to us.
+        // Stop mantling if the wall held is not close enough to us.
         return;
     };
+    mantle_state.wall_normal = wall_normal;
     let Some(hit) = cast_move(
         -wall_normal * ctx.cfg.max_ledge_grab_distance,
         move_and_slide,
@@ -1452,6 +1453,7 @@ fn available_mantle_height(
     Some((
         MantleState {
             height_left: mantle_height,
+            wall_normal,
         },
         MantleOutput {
             wall_normal,
@@ -1576,8 +1578,10 @@ fn snap_to_ground(move_and_slide: &EnvironmentMoveAndSlide, ctx: &mut CtxItem) {
     depenetrate_character(move_and_slide, ctx);
 }
 
-fn closest_wall_normal(
-    dist: f32,
+/// The closest wall that faces as the one `held` does, within half a right angle: hung from in a
+/// corner, the wall beside the ledge may be the nearer, and is not the one to climb.
+fn held_wall_normal(
+    held: Dir3,
     move_and_slide: &EnvironmentMoveAndSlide,
     ctx: &CtxItem,
 ) -> Option<(Vec3, Dir3)> {
@@ -1586,10 +1590,11 @@ fn closest_wall_normal(
         ctx.derived.collider(&ctx.state),
         ctx.transform.translation,
         ctx.transform.rotation,
-        dist + ctx.cfg.move_and_slide.skin_width,
+        ctx.cfg.max_ledge_grab_distance + ctx.cfg.move_and_slide.skin_width,
         &ctx.cfg.filter,
         |_entity, contact_point, normal| {
             if normal.y.abs() < ctx.cfg.min_walk_cos
+                && normal.dot(*held) > std::f32::consts::FRAC_1_SQRT_2
                 && !closest_wall.is_some_and(|(p, _)| p.penetration < contact_point.penetration)
             {
                 closest_wall = Some((*contact_point, normal));
@@ -1847,9 +1852,9 @@ fn handle_ledge_jump_dir(
     }
     // Up and over the ledge, or let go of it: by the look and the forward input with a camera,
     // and without one by the move against the wall hung from (away from it lets go).
-    let wall = match ctx.cam {
-        None => closest_wall_normal(ctx.cfg.max_ledge_grab_distance, move_and_slide, ctx),
-        Some(_) => None,
+    let wall = match (ctx.cam, ctx.state.mantle.as_ref()) {
+        (None, Some(held)) => held_wall_normal(held.wall_normal, move_and_slide, ctx),
+        _ => None,
     };
     let (flat_fwd, over) = match wall {
         Some((_, normal)) => {
