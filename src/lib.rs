@@ -62,9 +62,13 @@ mod dynamics;
 mod fixed_update_utils;
 pub mod input;
 mod kcc;
+mod ledge;
 #[cfg(feature = "pickup")]
 mod pickup_glue;
 mod water;
+
+pub use kcc::wish_velocity;
+pub use ledge::ledge_taken;
 
 /// Also requires you to add [`PhysicsPlugins`] and [`EnhancedInputPlugin`] to work properly.
 pub struct AhoyPlugin {
@@ -418,13 +422,11 @@ pub struct CharacterControllerState {
     pub last_step_up: Stopwatch,
     pub last_step_down: Stopwatch,
     pub crane_height_left: Option<f32>,
-    /// While a crane is in progress: the height of the top of the ledge it climbs onto, where
-    /// the probe that found the ledge met it (the frame `Transform` is in). Read it rather than
-    /// working it out from [`Self::crane_height_left`], which carries the probe's skins.
-    pub crane_top: Option<f32>,
-    /// While a crane is in progress: the face of the wall it goes up, as its normal over the
-    /// ground (out of the wall), where the probe that found the ledge met it.
-    pub crane_wall: Option<Vec3>,
+    /// The ledge the character is on, while a crane or a mantle is in progress (the frame `Transform`
+    /// is in). Read it rather than working it out from [`Self::crane_height_left`] or
+    /// [`MantleState::height_left`], or from where the character is: a ledge is taken a little before
+    /// its wall is met.
+    pub ledge: Option<HeldLedge>,
     /// A run up a wall is asked for: how high the jump at it goes (m), taken by the jump.
     pub wall_run: Option<f32>,
     /// Since the last run up a wall left the ground.
@@ -466,8 +468,7 @@ impl Default for CharacterControllerState {
             last_step_up: max_stopwatch(),
             last_step_down: max_stopwatch(),
             crane_height_left: None,
-            crane_top: None,
-            crane_wall: None,
+            ledge: None,
             wall_run: None,
             last_wall_run: max_stopwatch(),
             last_ledge_jump: max_stopwatch(),
@@ -481,10 +482,21 @@ impl Default for CharacterControllerState {
     }
 }
 
+/// A ledge a character is on, or would take.
+#[derive(Clone, Copy, Reflect, Debug, PartialEq)]
+pub struct HeldLedge {
+    /// The point of its edge in front of the character: on the wall's face, at the top's height.
+    pub edge: Vec3,
+    /// The wall's normal over the ground, out of the wall.
+    pub wall: Vec3,
+}
+
 /// The state of a mantle in progress.
 #[derive(Clone, Reflect, Debug)]
 pub struct MantleState {
     pub height_left: f32,
+    /// How far the ledge's top is over where the character's place ends the climb (m).
+    pub top_over: f32,
     /// The normal of the wall whose ledge is held: in a corner another may be nearer.
     pub wall_normal: Dir3,
 }

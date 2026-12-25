@@ -10,9 +10,12 @@ use core::fmt::Debug;
 use core::time::Duration;
 use tracing::warn;
 
+use crate::ledge::{
+    Hold, LANDING_CLEARANCE, Ledge, Probe, catching, clear_of_last, craned, mantled, within_jump,
+};
 use crate::{
     CharacterControllerDerivedProps, CharacterControllerOutput, CharacterControllerState,
-    MantleOutput, MantleState, input::AccumulatedInput, prelude::*,
+    HeldLedge, MantleOutput, MantleState, input::AccumulatedInput, prelude::*,
 };
 
 pub(super) fn plugin(schedule: Interned<dyn ScheduleLabel>) -> impl Fn(&mut App) {
@@ -150,6 +153,10 @@ fn run_kcc(
             } else {
                 air_move(wish_velocity, &time, &move_and_slide, &mut ctx);
             }
+        }
+
+        if ctx.state.crane_height_left.is_none() && ctx.state.mantle.is_none() {
+            ctx.state.ledge = None;
         }
 
         let was_grounded = ctx.state.grounded.is_some();
@@ -859,13 +866,14 @@ fn handle_mantle_movement(
         // it, not the trailing one alone as the body rounds the wall's end.
         let stepped = ctx.transform.translation;
         ctx.transform.translation += along * aside.signum() * ctx.derived.radius(&ctx.state);
-        let ahead = available_mantle_height(-*wall_normal, time, move_and_slide, ctx);
+        let ahead = probe(move_and_slide, ctx).holdable(ctx.transform.translation, -*wall_normal);
         ctx.transform.translation = stepped;
         match ahead {
-            Some((there, _))
+            Some(Hold { state: there, .. })
                 if (there.height_left - mantle_state.height_left).abs() < SHIMMY_STEP =>
             {
                 mantle_state.height_left = there.height_left;
+                mantle_state.top_over = there.top_over;
                 ctx.velocity.0 = climbing + shimmied;
             }
             _ => {
@@ -879,6 +887,14 @@ fn handle_mantle_movement(
     } else {
         ctx.state.last_step_down.reset();
     }
+    // The edge in front of it now: up the wall, along it, or on a platform that moves.
+    let at = ctx.transform.translation;
+    ctx.state.ledge = Some(HeldLedge::of(
+        at,
+        hit.point1,
+        *wall_normal,
+        at.y + mantle_state.height_left + mantle_state.top_over,
+    ));
     ctx.state.mantle = Some(mantle_state);
 }
 
@@ -904,27 +920,6 @@ fn calc_climb_factor(ctx: &CtxItem, wish_velocity: Vec3, wall_normal: Dir3) -> f
     let cos = (forward(ctx.state.orientation) * movement.abs()).y;
     let factor = ((cos + ctx.cfg.climb_reverse_sin) * ctx.cfg.climb_sensitivity).clamp(-1.0, 1.0);
     if movement < 0.0 { -factor } else { factor }
-}
-
-/// Whether a ledge met in the air is taken unasked: the character's own jump, the move into
-/// the wall ([`available_ledge_height`] and [`available_mantle_height`] look along it), and an
-/// input that lets it. Hung from wherever the hands reach it (the mantle's own reach); stood on
-/// only if the jump could have reached its top ([`within_jump`]).
-fn catching(ctx: &CtxItem) -> bool {
-    ctx.cfg.catch_after_jump
-        && ctx.input.parkour
-        && ctx.state.jumped_from.is_some()
-        && ctx.state.grounded.is_none()
-        && ctx.input.last_movement.is_some()
-}
-
-/// Whether a ledge whose top is at `top` (m) is within the reach of the jump the character is in:
-/// no higher over its take-off than the jump's own height. A ledge over that is climbed when the
-/// climb is asked, never caught by a tap.
-fn within_jump(ctx: &CtxItem, top: f32) -> bool {
-    ctx.state
-        .jumped_from
-        .is_some_and(|from| top - from <= ctx.cfg.jump_height)
 }
 
 /// A run at a wall over the step and under [`CharacterController::run_over_height`], with room
@@ -956,22 +951,10 @@ fn update_run_over(
     let Some(wall) = cast_move(into * ctx.cfg.min_crane_ledge_space, move_and_slide, ctx) else {
         return;
     };
-    let Some(Ledge {
-        height,
-        top,
-        wall: face,
-    }) = available_ledge_height(
-        wish_velocity,
-        ctx.cfg.min_crane_ledge_space,
-        ctx.cfg.min_crane_cos,
-        ctx.cfg.run_over_height,
-        time,
-        move_and_slide,
-        ctx,
-    )
-    else {
+    let Some(ledge) = climbable(wish_velocity, ctx.cfg.run_over_height, move_and_slide, ctx) else {
         return;
     };
+    let height = ledge.height;
     // Under the step's lift (the ledge height carries two skins), the step takes it.
     if height <= ctx.cfg.step_size + 2.0 * ctx.cfg.move_and_slide.skin_width {
         return;
@@ -986,8 +969,7 @@ fn update_run_over(
     let to_face = wall.distance.max(approach * time.delta_secs());
     ctx.state.run_over = Some((approach * height / to_face).max(ctx.cfg.crane_speed));
     ctx.state.crane_height_left = Some(height);
-    ctx.state.crane_top = Some(top);
-    ctx.state.crane_wall = Some(face);
+    ctx.state.ledge = Some(ledge.held());
     ctx.state.mantle = None;
     ctx.input.craned = None;
     ctx.input.jumped = None;
@@ -1047,25 +1029,25 @@ fn update_crane_state(
     move_and_slide: &EnvironmentMoveAndSlide,
     ctx: &mut CtxItem,
 ) {
-    let asked = ctx
-        .input
-        .craned
-        .as_ref()
-        .is_some_and(|t| t.elapsed() <= ctx.cfg.crane_input_buffer);
+    let asked = craned(ctx.cfg, &ctx.input, Duration::ZERO);
     if !asked {
         // Unasked, a ledge is only ever taken: a climb in progress is left to go on, and a
         // ledge out of the jump's reach changes nothing (a refused catch had ended the pull up
         // it met in progress, and the body's climb up a 3 m wall stepped its root 23 cm).
-        if !catching(ctx) || ctx.state.crane_height_left.is_some() || ctx.state.mantle.is_some() {
+        if !catching(ctx.cfg, &ctx.state, &ctx.input)
+            || ctx.state.grounded.is_some()
+            || ctx.state.crane_height_left.is_some()
+            || ctx.state.mantle.is_some()
+        {
             return;
         }
-        let Some(ledge) = available_crane_height(wish_velocity, time, move_and_slide, ctx) else {
+        let Some(ledge) = crane_ledge(wish_velocity, move_and_slide, ctx) else {
             return;
         };
-        let soles = ctx.transform.translation.y + ctx.derived.pos_to_feet_dist(&ctx.state);
         if !within_jump(
-            ctx,
-            soles + ledge.height - 2.0 * ctx.cfg.move_and_slide.skin_width,
+            ctx.cfg,
+            &ctx.state,
+            probe(move_and_slide, ctx).over(ctx.transform.translation, &ledge),
         ) {
             return;
         }
@@ -1073,7 +1055,7 @@ fn update_crane_state(
         return;
     }
 
-    let Some(ledge) = available_crane_height(wish_velocity, time, move_and_slide, ctx) else {
+    let Some(ledge) = crane_ledge(wish_velocity, move_and_slide, ctx) else {
         end_crane(ctx);
         // A ledge over the crane's reach that a jump and the catch at its top still get to is
         // jumped at: whoever holds "up" at a wall means to go up it. A wall with no ledge in
@@ -1082,17 +1064,7 @@ fn update_crane_state(
             let body =
                 ctx.derived.pos_to_head_dist(&ctx.state) - ctx.derived.pos_to_feet_dist(&ctx.state);
             let reach = ctx.cfg.jump_height + body;
-            if available_ledge_height(
-                wish_velocity,
-                ctx.cfg.min_crane_ledge_space,
-                ctx.cfg.min_crane_cos,
-                reach,
-                time,
-                move_and_slide,
-                ctx,
-            )
-            .is_some()
-            {
+            if climbable(wish_velocity, reach, move_and_slide, ctx).is_some() {
                 ctx.input.jumped = Some(Stopwatch::new());
             } else if ctx.cfg.wall_run_height > 0.0 {
                 // Over a jump's reach, a ledge is still run up to by a character coming at its
@@ -1103,12 +1075,9 @@ fn update_crane_state(
                     Err(_) => 0.0,
                 };
                 if approach >= ctx.cfg.wall_run_speed
-                    && let Some(ledge) = available_ledge_height(
+                    && let Some(ledge) = climbable(
                         wish_velocity,
-                        ctx.cfg.min_crane_ledge_space,
-                        ctx.cfg.min_crane_cos,
                         reach + ctx.cfg.wall_run_height,
-                        time,
                         move_and_slide,
                         ctx,
                     )
@@ -1129,12 +1098,11 @@ fn update_crane_state(
 }
 
 /// A crane over `ledge` begins.
-/// The crane ends: what it said of its ledge (the top, the wall) goes with it, so nothing reads
-/// a crane's ledge once it is over.
+/// The crane ends: what it said of its ledge goes with it, so nothing reads a crane's ledge once it
+/// is over.
 fn end_crane(ctx: &mut CtxItem) {
     ctx.state.crane_height_left = None;
-    ctx.state.crane_top = None;
-    ctx.state.crane_wall = None;
+    ctx.state.ledge = None;
 }
 
 fn take_crane(ledge: Ledge, ctx: &mut CtxItem) {
@@ -1146,154 +1114,49 @@ fn take_crane(ledge: Ledge, ctx: &mut CtxItem) {
 
     ctx.state.mantle = None;
     ctx.state.crane_height_left = Some(ledge.height);
-    ctx.state.crane_top = Some(ledge.top);
-    ctx.state.crane_wall = Some(ledge.wall);
+    ctx.state.ledge = Some(ledge.held());
 }
 
-fn available_crane_height(
-    wish_velocity: Vec3,
-    time: &Time,
-    move_and_slide: &EnvironmentMoveAndSlide,
-    ctx: &mut CtxItem,
-) -> Option<Ledge> {
-    available_ledge_height(
-        wish_velocity,
-        ctx.cfg.min_crane_ledge_space,
-        ctx.cfg.min_crane_cos,
-        ctx.cfg.crane_height,
-        time,
+/// What the character's probes for a ledge ask with.
+fn probe<'a, 'w, 's>(
+    move_and_slide: &'a EnvironmentMoveAndSlide<'a, 'w, 's>,
+    ctx: &'a CtxItem,
+) -> Probe<'a, 'w, 's> {
+    Probe {
         move_and_slide,
-        ctx,
+        cfg: ctx.cfg,
+        derived: ctx.derived,
+        state: &ctx.state,
+        rotation: ctx.transform.rotation,
+    }
+}
+
+/// A ledge at most `height` over the soles that the character can climb onto from where it is.
+fn climbable(
+    wish_velocity: Vec3,
+    height: f32,
+    move_and_slide: &EnvironmentMoveAndSlide,
+    ctx: &CtxItem,
+) -> Option<Ledge> {
+    probe(move_and_slide, ctx).climbable(
+        ctx.transform.translation,
+        wish_velocity,
+        ctx.velocity.0,
+        height,
     )
+}
+
+fn crane_ledge(
+    wish_velocity: Vec3,
+    move_and_slide: &EnvironmentMoveAndSlide,
+    ctx: &CtxItem,
+) -> Option<Ledge> {
+    climbable(wish_velocity, ctx.cfg.crane_height, move_and_slide, ctx)
 }
 
 /// How far past the height its hands need a run up a wall is aimed (m): the catch is made on
 /// the way up, not at the very top of the rise.
 const WALL_RUN_OVER: f32 = 0.25;
-
-/// How far over a ledge the room to land on it is looked for (m).
-const LANDING_CLEARANCE: f32 = 0.05;
-
-/// A ledge a climb can go over.
-#[derive(Clone, Copy, Debug)]
-struct Ledge {
-    /// How far the body rises to go onto it from where it is (m), two skins over its top.
-    height: f32,
-    /// The height of its top, where the probe landing on it met it.
-    top: f32,
-    /// Its wall's normal over the ground, out of the wall.
-    wall: Vec3,
-}
-
-fn available_ledge_height(
-    wish_velocity: Vec3,
-    min_depth: f32,
-    min_cos: f32,
-    max_height: f32,
-    time: &Time,
-    move_and_slide: &EnvironmentMoveAndSlide,
-    ctx: &mut CtxItem,
-) -> Option<Ledge> {
-    let original_position = ctx.transform.translation;
-    let original_velocity = ctx.velocity.0;
-
-    let wish_dir = if let Ok(wish_dir) = Dir3::new(wish_velocity) {
-        wish_dir
-    } else if let Ok(vel_dir) = Dir3::new(vec3(ctx.velocity.0.x, 0.0, ctx.velocity.0.z)) {
-        vel_dir
-    } else {
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-
-    ctx.velocity.y = 0.0;
-    ground_accelerate(wish_velocity, ctx.cfg.acceleration_hz, time, ctx);
-    ctx.velocity.y = 0.0;
-    ctx.velocity.0 += ctx.state.platform_velocity;
-
-    // Check wall
-    let cast_dir = wish_dir;
-    let cast_len = min_depth;
-    let Some(wall_hit) = cast_move(cast_dir * cast_len, move_and_slide, ctx) else {
-        // nothing to move onto
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-    let wall_normal = vec3(wall_hit.normal1.x, 0.0, wall_hit.normal1.z).normalize_or_zero();
-
-    if (-wall_normal).dot(*wish_dir) < min_cos {
-        ctx.velocity.0 = original_velocity;
-        return None;
-    }
-
-    // step up
-    let cast_dir = Dir3::Y;
-    let cast_len = max_height;
-
-    let hit = cast_move(cast_dir * cast_len, move_and_slide, ctx);
-
-    let up_dist = hit.map(|hit| hit.distance).unwrap_or(cast_len);
-    ctx.transform.translation += cast_dir * up_dist;
-
-    // Move onto ledge (penetration explicitly allowed since the ledge can be below a wall)
-    ctx.transform.translation += -wall_normal * min_depth;
-
-    // Move down
-    let cast_dir = Dir3::NEG_Y;
-    let cast_len = up_dist;
-    let Some(down_dist) =
-        cast_move(cast_dir * cast_len, move_and_slide, ctx).map(|hit| hit.distance)
-    else {
-        ctx.transform.translation = original_position;
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-    // The down cast stops a skin above the ledge. A body lifted exactly that far and cast
-    // forward grazes the ledge's edge within its skin, so the landing reads as blocked: lift it
-    // clear of the edge.
-    let ledge_height = up_dist - down_dist + 2.0 * ctx.cfg.move_and_slide.skin_width;
-
-    // Okay, we found a potentially ledge!
-    ctx.transform.translation = original_position;
-
-    // step up, and a little over: a body cast forward two skins above the ledge still grazes
-    // its top somewhere along the cast about one time in two (a hit 0.17 m in, its normal the
-    // ledge's own), and a body hanging still under the ledge then hangs there for good, since
-    // nothing changes for the next try. The room to land is looked for clear of the surface.
-    ctx.transform.translation.y += ledge_height + LANDING_CLEARANCE;
-
-    // check the full climb
-
-    // make sure we have enough space to land
-    let cast_dir = -wall_normal;
-    let cast_len = min_depth;
-    if cast_move(cast_dir * cast_len, move_and_slide, ctx).is_some() {
-        ctx.transform.translation = original_position;
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-    ctx.transform.translation += cast_dir * cast_len;
-
-    let cast_dir = Dir3::NEG_Y;
-    let cast_len = ledge_height + LANDING_CLEARANCE;
-    let hit = cast_move(cast_dir * cast_len, move_and_slide, ctx);
-
-    // Reset KCC from speculative climb to actual current state
-    ctx.transform.translation = original_position;
-    ctx.velocity.0 = original_velocity;
-
-    // If this doesn't hit, our climb was actually going through geometry. Bail.
-    let hit = hit?;
-    if hit.normal1.y < ctx.cfg.min_walk_cos {
-        return None;
-    }
-
-    Some(Ledge {
-        height: ledge_height,
-        top: hit.point1.y,
-        wall: wall_normal,
-    })
-}
 
 fn update_mantle_state(
     wish_velocity: Vec3,
@@ -1309,21 +1172,15 @@ fn update_mantle_state(
         return;
     }
 
-    let asked = ctx
-        .input
-        .mantled
-        .as_ref()
-        .is_some_and(|t| t.elapsed() <= ctx.cfg.mantle_input_buffer);
-    if !asked && !catching(ctx) {
+    let caught = catching(ctx.cfg, &ctx.state, &ctx.input) && ctx.state.grounded.is_none();
+    if !mantled(ctx.cfg, &ctx.input, Duration::ZERO) && !caught {
         return;
     }
-    // A jump up off a ledge is on its way to the next: the one just left is not taken again.
-    if ctx.state.last_ledge_jump.elapsed() < ctx.cfg.ledge_jump_regrab {
+    if !clear_of_last(ctx.cfg, &ctx.state, Duration::ZERO) {
         return;
     }
 
-    let Some((mantle_state, mantle_output)) =
-        available_mantle_height(wish_velocity, time, move_and_slide, ctx)
+    let Some(hold) = probe(move_and_slide, ctx).holdable(ctx.transform.translation, wish_velocity)
     else {
         return;
     };
@@ -1333,134 +1190,9 @@ fn update_mantle_state(
     // Ensure we don't immediately jump on the surface if mantle and jump are bound to the same key
     ctx.input.jumped = None;
 
-    ctx.state.mantle = Some(mantle_state);
-    ctx.output.mantle = Some(mantle_output);
-}
-
-fn available_mantle_height(
-    wish_velocity: Vec3,
-    time: &Time,
-    move_and_slide: &EnvironmentMoveAndSlide,
-    ctx: &mut CtxItem,
-) -> Option<(MantleState, MantleOutput)> {
-    let original_position = ctx.transform.translation;
-    let original_velocity = ctx.velocity.0;
-
-    let wish_dir = if let Ok(wish_dir) = Dir3::new(wish_velocity) {
-        wish_dir
-    } else if let Ok(fwd) = Dir3::new({
-        let fwd = forward(ctx.state.orientation);
-        vec3(fwd.x, 0.0, fwd.z)
-    }) {
-        fwd
-    } else {
-        return None;
-    };
-
-    ctx.velocity.y = 0.0;
-    ground_accelerate(wish_velocity, ctx.cfg.acceleration_hz, time, ctx);
-    ctx.velocity.y = 0.0;
-    ctx.velocity.0 += ctx.state.platform_velocity;
-
-    // Check wall
-    let cast_dir = wish_dir;
-    let cast_len = ctx.cfg.max_ledge_grab_distance;
-    let Some(wall_hit) = cast_move(cast_dir * cast_len, move_and_slide, ctx) else {
-        // nothing to move onto
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-    let wall_normal = Dir3::new_unchecked(wall_hit.normal1);
-
-    if (-wall_normal).dot(*wish_dir) < ctx.cfg.min_mantle_cos {
-        ctx.velocity.0 = original_velocity;
-        return None;
-    }
-
-    ctx.transform.translation += cast_dir * wall_hit.distance;
-    depenetrate_character(move_and_slide, ctx);
-    let wall_pos = ctx.transform.translation;
-
-    // step up
-    let cast_dir = Dir3::Y;
-    let cast_len = ctx.cfg.mantle_height;
-
-    let up_dist = cast_move_hands(cast_dir * cast_len, move_and_slide, ctx)
-        .map(|hit| hit.distance)
-        .unwrap_or(cast_len);
-    ctx.transform.translation += cast_dir * up_dist;
-
-    let radius = ctx.derived.radius(&ctx.state);
-    let hand_to_wall_dist =
-        radius + ctx.cfg.move_and_slide.skin_width + ctx.cfg.min_ledge_grab_space.half_size.z;
-    // Move onto ledge (penetration explicitly allowed since the ledge can be below a wall)
-    ctx.transform.translation += -wall_normal * hand_to_wall_dist;
-
-    // Move down
-    let cast_dir = Dir3::NEG_Y;
-    let cast_len = up_dist;
-    let Some(down_dist) =
-        cast_move_hands(cast_dir * cast_len, move_and_slide, ctx).map(|hit| hit.distance)
-    else {
-        ctx.transform.translation = original_position;
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-
-    let ledge_height = up_dist - down_dist;
-
-    // Okay, we found a potential mantle!
-    ctx.transform.translation = wall_pos;
-
-    // step up, and a little over: hands cast forward at the very height the down cast stopped
-    // at graze the ledge's top somewhere along the cast now and then, and the ledge reads as
-    // having no room (a hang going along one found none every few steps).
-    ctx.transform.translation.y += ledge_height + LANDING_CLEARANCE;
-
-    // check the full mantle
-
-    // make sure we have enough space to land
-    let cast_dir = -wall_normal;
-    let cast_len = hand_to_wall_dist;
-    if cast_move_hands(cast_dir * cast_len, move_and_slide, ctx).is_some() {
-        ctx.transform.translation = original_position;
-        ctx.velocity.0 = original_velocity;
-        return None;
-    };
-    ctx.transform.translation += cast_dir * cast_len;
-
-    let cast_dir = Dir3::NEG_Y;
-    let cast_len = ledge_height + LANDING_CLEARANCE;
-    let hit = cast_move_hands(cast_dir * cast_len, move_and_slide, ctx);
-
-    // Reset KCC from speculative mantle to actual current state
-    ctx.transform.translation = original_position;
-    ctx.velocity.0 = original_velocity;
-
-    // If this doesn't hit, our mantle was actually going through geometry. Bail.
-    let hit = hit?;
-    if hit.normal1.y < ctx.cfg.min_walk_cos {
-        return None;
-    }
-
-    let kcc_height = ctx.derived.pos_to_head_dist(&ctx.state);
-    let mantle_height = ledge_height - kcc_height + ctx.cfg.climb_pull_up_height;
-
-    if mantle_height < 0.0 {
-        return None;
-    }
-
-    Some((
-        MantleState {
-            height_left: mantle_height,
-            wall_normal,
-        },
-        MantleOutput {
-            wall_normal,
-            ledge_position: hit.point1,
-            wall_entity: hit.entity,
-        },
-    ))
+    ctx.state.ledge = Some(hold.ledge);
+    ctx.state.mantle = Some(hold.state);
+    ctx.output.mantle = Some(hold.output);
 }
 
 fn handle_climbdown(
@@ -1504,8 +1236,7 @@ fn handle_climbdown(
     };
     ctx.transform.translation += cast_dir * cast_len;
 
-    let Some((mantle_state, mantle_output)) =
-        available_mantle_height(-wish_velocity, time, move_and_slide, ctx)
+    let Some(hold) = probe(move_and_slide, ctx).holdable(ctx.transform.translation, -wish_velocity)
     else {
         ctx.transform.translation = original_position;
         return;
@@ -1516,8 +1247,9 @@ fn handle_climbdown(
     ctx.input.jumped = None;
     ctx.input.climbdown = None;
 
-    ctx.state.mantle = Some(mantle_state);
-    ctx.output.mantle = Some(mantle_output);
+    ctx.state.ledge = Some(hold.ledge);
+    ctx.state.mantle = Some(hold.state);
+    ctx.output.mantle = Some(hold.output);
 }
 
 fn move_character(time: &Time, move_and_slide: &EnvironmentMoveAndSlide, ctx: &mut CtxItem) {
@@ -1980,17 +1712,7 @@ fn wall_run_ahead(
     let reach = ctx.cfg.jump_height + body;
     let from = ctx.transform.translation;
     ctx.transform.translation += into * wall.distance;
-    let ledge = |ctx: &mut CtxItem, height: f32| {
-        available_ledge_height(
-            wish_velocity,
-            ctx.cfg.min_crane_ledge_space,
-            ctx.cfg.min_crane_cos,
-            height,
-            time,
-            move_and_slide,
-            ctx,
-        )
-    };
+    let ledge = |ctx: &CtxItem, height: f32| climbable(wish_velocity, height, move_and_slide, ctx);
     let jump = match ledge(ctx, reach) {
         Some(_) => None,
         None => ledge(ctx, reach + ctx.cfg.wall_run_height).map(|ledge| {
@@ -2031,11 +1753,21 @@ fn validate_velocity(ctx: &mut CtxItem) {
 
 #[must_use]
 fn calculate_wish_velocity(ctx: &CtxItem) -> Vec3 {
-    let movement = ctx.input.last_movement.unwrap_or_default();
-    let mut forward = forward(ctx.state.orientation);
+    wish_velocity(ctx.cfg, &ctx.state, &ctx.input)
+}
+
+/// How a character is asked to move over the ground (m/s).
+#[must_use]
+pub fn wish_velocity(
+    cfg: &CharacterController,
+    state: &CharacterControllerState,
+    input: &AccumulatedInput,
+) -> Vec3 {
+    let movement = input.last_movement.unwrap_or_default();
+    let mut forward = forward(state.orientation);
     forward.y = 0.0;
     forward = forward.normalize_or_zero();
-    let mut right = right(ctx.state.orientation);
+    let mut right = right(state.orientation);
     right.y = 0.0;
     right = right.normalize_or_zero();
 
@@ -2045,10 +1777,10 @@ fn calculate_wish_velocity(ctx: &CtxItem) -> Vec3 {
     let wish_dir = wish_vel.normalize_or_zero();
 
     // clamp the speed lower if ducking
-    let speed = if ctx.state.crouching {
-        ctx.cfg.speed * ctx.cfg.crouch_speed_scale
+    let speed = if state.crouching {
+        cfg.speed * cfg.crouch_speed_scale
     } else {
-        ctx.cfg.speed
+        cfg.speed
     };
     wish_dir * speed * magnitude
 }
