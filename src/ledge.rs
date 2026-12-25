@@ -36,15 +36,34 @@ pub fn ledge_taken(
     };
     let caught = catching(cfg, state, input);
     let asked = craned(cfg, input, after);
+    // Both look for a wall the way it is asked to go: one look, as far as the farther of them, says
+    // there is none.
+    if let Ok(ahead) = Dir3::new(wish_velocity) {
+        let reach = cfg.min_crane_ledge_space.max(cfg.max_ledge_grab_distance);
+        probe.cast(derived.collider(state), at, ahead * reach)?;
+    }
+    // On the ground it takes none: a landing's last centimetres met the floor's own top as one.
+    let lands = || {
+        velocity.y <= cfg.unground_speed
+            && probe
+                .cast(
+                    derived.collider(state),
+                    at,
+                    Vec3::NEG_Y * cfg.ground_distance,
+                )
+                .is_some_and(|hit| hit.normal1.y >= cfg.min_walk_cos)
+    };
     if (asked || caught)
         && let Some(ledge) = probe.climbable(at, wish_velocity, velocity, cfg.crane_height)
         && (asked || within_jump(cfg, state, probe.over(at, &ledge)))
+        && !lands()
     {
         return Some(ledge.held());
     }
     if (caught || mantled(cfg, input, after))
         && clear_of_last(cfg, state, after)
         && let Some(hold) = probe.holdable(at, wish_velocity)
+        && !lands()
     {
         return Some(hold.ledge);
     }
