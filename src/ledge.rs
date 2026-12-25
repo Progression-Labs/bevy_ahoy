@@ -2,6 +2,7 @@
 //! whoever foresees its flight asks where it will be ([`ledge_taken`]).
 
 use avian3d::character_controller::move_and_slide::MoveHitData;
+use bevy_time::Stopwatch;
 use core::time::Duration;
 
 use crate::{
