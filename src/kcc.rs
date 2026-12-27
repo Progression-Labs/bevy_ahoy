@@ -337,7 +337,7 @@ fn ground_move(
 
     let hit = cast_move(movement, move_and_slide, ctx);
 
-    if hit.is_none() {
+    if hit.is_none() && !grazes(movement, move_and_slide, ctx) {
         ctx.transform.translation += movement;
         ctx.velocity.0 -= ctx.state.platform_velocity;
         depenetrate_character(move_and_slide, ctx);
@@ -627,6 +627,34 @@ const STEP_LIFTS: usize = 4;
 /// much of the height it was lifted from it is back on the floor it left.
 const AT_FACE: f32 = 0.005;
 
+/// Whether a level `movement` that [`cast_move`] finds clear ends inside the skin of a face too
+/// steep to walk, going into it. The cast looks the skin's width past the move along the way it
+/// goes, and well across a face little of that is toward it: at 75 degrees a 22 mm tick and the
+/// 15 mm skin reach 9 mm nearer a riser held 15 mm off, and miss it. Moved as if clear, the body
+/// was pushed back out of the skin every tick and slid along a riser it never tried to step up.
+fn grazes(movement: Vec3, move_and_slide: &EnvironmentMoveAndSlide, ctx: &CtxItem) -> bool {
+    let skin = ctx.cfg.move_and_slide.skin_width;
+    let mut grazes = false;
+    move_and_slide.intersections(
+        ctx.derived.collider(&ctx.state),
+        ctx.transform.translation + movement,
+        ctx.transform.rotation,
+        skin,
+        &ctx.cfg.filter,
+        |_entity, contact_point, normal| {
+            grazes = normal.y.abs() < ctx.cfg.min_walk_cos
+                && normal.dot(movement) < 0.0
+                && contact_point.penetration + skin > GRAZE;
+            !grazes
+        },
+    );
+    grazes
+}
+
+/// How far into the skin of a face a move goes before it counts as going into it (m): over what
+/// depenetration leaves of a body sliding straight along a wall.
+const GRAZE: f32 = 0.0005;
+
 /// One try at a step: up by `lift` (or to what is overhead), forward, down onto what is there.
 /// False when there is no room to stand ahead or nothing walkable to land on; the caller puts
 /// the body back.
@@ -637,12 +665,11 @@ fn step_up(
     lift: f32,
     original_velocity: Vec3,
 ) -> bool {
-    let at_face = cast_move(
-        original_velocity.with_y(0.0) * time.delta_secs(),
-        move_and_slide,
-        ctx,
-    )
-    .is_some_and(|h| h.distance <= AT_FACE);
+    let movement = original_velocity.with_y(0.0) * time.delta_secs();
+    let at_face = match cast_move(movement, move_and_slide, ctx) {
+        Some(hit) => hit.distance <= AT_FACE,
+        None => grazes(movement, move_and_slide, ctx),
+    };
 
     let cast_dir = Dir3::Y;
     let cast_len = lift;
