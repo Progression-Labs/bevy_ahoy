@@ -448,11 +448,22 @@ pub struct CharacterControllerState {
     /// In the air from the character's own jump off the ground, since it last stood: the height
     /// of its soles as it left (m), so a ledge caught unasked is one the jump could have reached.
     pub jumped_from: Option<f32>,
+    /// Where a character in the air has stayed within [`WEDGED_WITHIN`] of, and how long: held up by
+    /// faces too steep to stand on (a crevice, the gap between a basin's wall and a bowl). Past
+    /// [`WEDGED_AFTER`] what holds it up is its ground, so it can jump out.
+    pub wedged: Option<(Vec3, Duration)>,
     /// The current state of the mantle, if a mantle is in progress.
     ///
     /// This is [`None`] if a mantle is not in progress.
     pub mantle: Option<MantleState>,
 }
+
+/// How long a character in the air goes nowhere before what holds it up counts as its ground.
+/// What it buys: a way out of any crevice. What it costs: that long in one before a jump.
+pub const WEDGED_AFTER: Duration = Duration::from_millis(200);
+/// How little a character that goes nowhere moves meanwhile (m): pushed at a face it creeps up
+/// it 5 cm a second. The top of a jump passes through this in 0.14 s at most.
+pub const WEDGED_WITHIN: f32 = 0.03;
 
 impl Default for CharacterControllerState {
     fn default() -> Self {
@@ -477,6 +488,7 @@ impl Default for CharacterControllerState {
             edge_released: false,
             run_over: None,
             jumped_from: None,
+            wedged: None,
             mantle: None,
         }
     }
@@ -516,6 +528,13 @@ pub struct CharacterControllerDerivedProps {
     pub crouching_collider: Collider,
     /// The collider representing the hands for mantling.
     pub hand_collider: Collider,
+}
+
+impl CharacterControllerState {
+    /// Whether the character is held up in the air by what is no floor ([`Self::wedged`]).
+    pub fn is_wedged(&self) -> bool {
+        self.wedged.is_some_and(|(_, held)| held >= WEDGED_AFTER)
+    }
 }
 
 impl CharacterControllerDerivedProps {
