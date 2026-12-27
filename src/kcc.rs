@@ -10,6 +10,7 @@ use core::fmt::Debug;
 use core::time::Duration;
 use tracing::warn;
 
+use crate::WEDGED_WITHIN;
 use crate::ledge::{
     Hold, LANDING_CLEARANCE, Ledge, Probe, catching, clear_of_last, craned, mantled, within_jump,
 };
@@ -159,6 +160,7 @@ fn run_kcc(
             ctx.state.ledge = None;
         }
 
+        update_wedged(&time, &mut ctx);
         let was_grounded = ctx.state.grounded.is_some();
         update_grounded(&move_and_slide, &colliders, &time, &mut ctx);
         if was_grounded {
@@ -1364,6 +1366,27 @@ fn held_wall_normal(
     closest_wall.map(|(p, normal)| (p.point, normal))
 }
 
+/// Counts how long the character has gone nowhere with nothing walkable under it. On a wedge taken
+/// for its ground it goes on counting until it moves.
+fn update_wedged(time: &Time, ctx: &mut CtxItem) {
+    let stands = ctx
+        .state
+        .grounded
+        .is_some_and(|hit| hit.normal1.y >= ctx.cfg.min_walk_cos);
+    let climbs = ctx.state.mantle.is_some() || ctx.state.crane_height_left.is_some();
+    if stands || climbs || ctx.water.level > WaterLevel::Feet {
+        ctx.state.wedged = None;
+        return;
+    }
+    let at = ctx.transform.translation;
+    ctx.state.wedged = match ctx.state.wedged {
+        Some((from, held)) if at.distance(from) <= WEDGED_WITHIN => {
+            Some((from, held.saturating_add(time.delta())))
+        }
+        _ => Some((at, Duration::ZERO)),
+    };
+}
+
 fn update_grounded(
     move_and_slide: &EnvironmentMoveAndSlide,
     colliders: &Query<ColliderComponents>,
@@ -1395,8 +1418,10 @@ fn update_grounded(
             ctx.cfg.ground_distance
         };
         let hit = cast_move(cast_dir * cast_dist, move_and_slide, ctx);
+        // Whatever holds up a character that falls no further is its ground, however steep: with none
+        // it could never jump out of a crevice.
         if let Some(hit) = hit
-            && hit.normal1.y >= ctx.cfg.min_walk_cos
+            && (hit.normal1.y >= ctx.cfg.min_walk_cos || ctx.state.is_wedged())
         {
             set_grounded(hit, colliders, time, ctx);
         } else {
