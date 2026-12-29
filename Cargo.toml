@@ -42,7 +42,7 @@ bevy_mod_mipmap_generator = { git = "https://github.com/slyedoc/bevy_mod_mipmap_
 avian3d = { git = "https://github.com/avianphysics/avian", branch = "main" }
 bevy_framepace = "0.20.0"
 bevy_fix_cursor_unlock_web = "0.2.0"
-wasm-bindgen = "=0.2.108"
+wasm-bindgen = "0.2.108"
 
 [package.metadata.bevy_cli.unstable]
 #web-multi-threading = true
