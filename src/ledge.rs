@@ -13,6 +13,10 @@ use crate::{
 /// How far over a ledge the room to land on it is looked for (m).
 pub(crate) const LANDING_CLEARANCE: f32 = 0.05;
 
+/// How far a lip may stand out over the face under it (m) for a character close to that face to lean
+/// out round it on its way up: a coping's, a sill's or a cornice's moulding. An eave is over that.
+pub(crate) const LIP: f32 = 0.12;
+
 /// The ledge a character in the air takes at `at`, moving at `velocity` and asked to move at
 /// `wish_velocity`, `after` from now with its inputs held as they are: the controller's own rule, its
 /// crane's before its mantle's.
@@ -183,6 +187,31 @@ impl Probe<'_, '_, '_> {
         )
     }
 
+    /// Where a character at `at`, close to a wall facing `wall_normal`, rises past what stops `shape`
+    /// within `rise` (m) over it: [`LIP`] out from the wall, if there is room to go there and it rises
+    /// further from there. None where nothing stops it, and under a ceiling or an eave.
+    pub fn round_lip(
+        &self,
+        shape: &Collider,
+        at: Vec3,
+        wall_normal: Vec3,
+        rise: f32,
+    ) -> Option<Vec3> {
+        let up = Vec3::Y * rise;
+        let stopped = self.cast(shape, at, up)?.distance;
+        let out = wall_normal * LIP;
+        if self
+            .cast(self.derived.collider(self.state), at, out)
+            .is_some()
+        {
+            return None;
+        }
+        let further = self
+            .cast(shape, at + out, up)
+            .is_none_or(|hit| hit.distance > stopped + LANDING_CLEARANCE);
+        further.then_some(at + out)
+    }
+
     /// How high (m) the top of `ledge` is, met by a character at `at`.
     pub fn over(&self, at: Vec3, ledge: &Ledge) -> f32 {
         at.y + self.derived.pos_to_feet_dist(self.state) + ledge.height
@@ -210,6 +239,13 @@ impl Probe<'_, '_, '_> {
         if (-wall_normal).dot(*wish_dir) < self.cfg.min_crane_cos {
             return None;
         }
+
+        // From under a lip, the climb goes up past it.
+        let face = at;
+        let (at, min_depth) = match self.round_lip(body, at, wall_normal, max_height) {
+            Some(out) => (out, min_depth + LIP),
+            None => (at, min_depth),
+        };
 
         // step up
         let up_dist = self
@@ -251,7 +287,7 @@ impl Probe<'_, '_, '_> {
 
         Some(Ledge {
             height,
-            held: HeldLedge::of(at, wall_hit.point1, wall_normal, hit.point1.y),
+            held: HeldLedge::of(face, wall_hit.point1, wall_normal, hit.point1.y),
         })
     }
 
@@ -282,15 +318,22 @@ impl Probe<'_, '_, '_> {
             &self.cfg.filter,
         );
 
+        // From under a lip, the hands go up past it.
+        let flat = vec3(wall_normal.x, 0.0, wall_normal.z).normalize_or_zero();
+        let mut hand_to_wall_dist = self.derived.radius(self.state)
+            + self.cfg.move_and_slide.skin_width
+            + self.cfg.min_ledge_grab_space.half_size.z;
+        if let Some(out) = self.round_lip(hands, wall_pos, flat, self.cfg.mantle_height) {
+            wall_pos = out;
+            hand_to_wall_dist += LIP;
+        }
+
         // step up
         let up_dist = self
             .cast(hands, wall_pos, Vec3::Y * self.cfg.mantle_height)
             .map_or(self.cfg.mantle_height, |hit| hit.distance);
 
         // Move onto ledge (penetration explicitly allowed since the ledge can be below a wall)
-        let hand_to_wall_dist = self.derived.radius(self.state)
-            + self.cfg.move_and_slide.skin_width
-            + self.cfg.min_ledge_grab_space.half_size.z;
         let onto = -wall_normal * hand_to_wall_dist;
         let over = wall_pos + Vec3::Y * up_dist + onto;
 

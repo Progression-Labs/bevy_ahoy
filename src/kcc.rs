@@ -12,7 +12,8 @@ use tracing::warn;
 
 use crate::WEDGED_WITHIN;
 use crate::ledge::{
-    Hold, LANDING_CLEARANCE, Ledge, Probe, catching, clear_of_last, craned, mantled, within_jump,
+    Hold, LANDING_CLEARANCE, LIP, Ledge, Probe, catching, clear_of_last, craned, mantled,
+    within_jump,
 };
 use crate::{
     CharacterControllerDerivedProps, CharacterControllerOutput, CharacterControllerState,
@@ -503,12 +504,62 @@ fn air_move(
     move_and_slide: &EnvironmentMoveAndSlide,
     ctx: &mut CtxItem,
 ) {
-    air_accelerate(wish_velocity, ctx.cfg.air_acceleration_hz, time, ctx);
+    // On its way up to a ledge it is asked to take, it goes round a lip over its head, not into it.
+    let climbs =
+        craned(ctx.cfg, &ctx.input, Duration::ZERO) || catching(ctx.cfg, &ctx.state, &ctx.input);
+    let rise = ctx.velocity.y;
+    let leans = climbs && lean_out(wish_velocity, rise, time, move_and_slide, ctx);
+    match leans {
+        true => ctx.velocity.0 = Vec3::Y * rise,
+        false => air_accelerate(wish_velocity, ctx.cfg.air_acceleration_hz, time, ctx),
+    }
     ctx.velocity.0 += ctx.state.platform_velocity;
 
     step_move(time, move_and_slide, ctx);
 
     ctx.velocity.0 -= ctx.state.platform_velocity;
+    // A lip just over its head holds the jump up while it leans out, and does not end it.
+    if leans {
+        ctx.velocity.y = rise;
+    }
+}
+
+/// How fast a character going up a wall leans out round a lip over its head (m/s).
+const LEAN_SPEED: f32 = 1.5;
+
+/// Moves a character that rises at `rise` (m/s) close to a wall ahead of it out from that wall, when a
+/// lip it can go round ([`LIP`]) is over its head and near enough that it is to start now. Whether it
+/// did.
+fn lean_out(
+    wish_velocity: Vec3,
+    rise: f32,
+    time: &Time,
+    move_and_slide: &EnvironmentMoveAndSlide,
+    ctx: &mut CtxItem,
+) -> bool {
+    let Ok(ahead) = Dir3::new(wish_velocity.with_y(0.0)) else {
+        return false;
+    };
+    let rise = rise * (LIP / LEAN_SPEED + time.delta_secs());
+    if rise <= 0.0 || cast_move(Vec3::Y * rise, move_and_slide, ctx).is_none() {
+        return false;
+    }
+    let Some(wall) = cast_move(ahead * ctx.cfg.min_crane_ledge_space, move_and_slide, ctx) else {
+        return false;
+    };
+    let out = wall.normal1.with_y(0.0).normalize_or_zero();
+    let at = ctx.transform.translation;
+    let body = ctx.derived.collider(&ctx.state);
+    if (-out).dot(*ahead) < ctx.cfg.min_crane_cos
+        || probe(move_and_slide, ctx)
+            .round_lip(body, at, out, rise)
+            .is_none()
+    {
+        return false;
+    }
+    // The way out is clear for all of the lip, which this is a part of.
+    ctx.transform.translation += out * (LEAN_SPEED * time.delta_secs()).min(LIP);
+    true
 }
 
 fn air_accelerate(wish_velocity: Vec3, acceleration_hz: f32, time: &Time, ctx: &mut CtxItem) {
@@ -775,6 +826,7 @@ fn handle_crane_movement(
 
     let cast_dir = Vec3::Y;
     let lift_speed = ctx.state.run_over.unwrap_or(ctx.cfg.crane_speed);
+    lean_out(*wish_dir, lift_speed, time, move_and_slide, ctx);
     let cast_len = (lift_speed * time.delta_secs()).min(crane_height);
     let top_hit = cast_move(cast_dir * cast_len, move_and_slide, ctx);
     let travel_dist = top_hit.map(|hit| hit.distance).unwrap_or(cast_len);
@@ -879,6 +931,13 @@ fn handle_mantle_movement(
             + ctx.cfg.min_ledge_grab_space.size().y;
     }
 
+    lean_out(
+        -*wall_normal,
+        climb_dist / time.delta_secs(),
+        time,
+        move_and_slide,
+        ctx,
+    );
     let top_hit = cast_move(climb_dir * climb_dist, move_and_slide, ctx);
     let travel_dist =
         top_hit.map(|hit| hit.distance).unwrap_or(climb_dist.abs()) * climb_dist.signum();
