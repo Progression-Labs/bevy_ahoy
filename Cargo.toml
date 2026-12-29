@@ -82,7 +82,6 @@ rustdoc-args = ["-Zunstable-options", "--generate-link-to-definition"]
 all-features = true
 
 [patch.crates-io]
-avian3d = { git = "https://github.com/slyedoc/avian", branch = "aurora" }
-parry3d = { git = "https://github.com/slyedoc/parry", branch = "bevy-main" }
-parry3d-f64 = { git = "https://github.com/slyedoc/parry", branch = "bevy-main" }
-glamx = { git = "https://github.com/slyedoc/glamx", branch = "bevy-main" }
+avian3d = { git = "https://github.com/Progression-Labs/avian", branch = "aurora" }
+parry3d = { git = "https://github.com/Progression-Labs/parry", branch = "aurora" }
+parry3d-f64 = { git = "https://github.com/Progression-Labs/parry", branch = "aurora" }
