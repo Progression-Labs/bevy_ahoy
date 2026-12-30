@@ -198,6 +198,11 @@ pub struct CharacterController {
     pub air_speed: f32,
     pub move_and_slide: MoveAndSlideConfig,
     pub max_speed: f32,
+    /// The fastest over the ground (m/s) a character is taken by what is too steep to stand on
+    /// ([`Self::min_walk_cos`]) as it slides or falls down it. One that comes onto it faster keeps
+    /// what it had and gains none. Without a limit nothing holds such a slide, and it goes ever
+    /// faster to the foot of the slope. Infinite is no limit.
+    pub slide_speed: f32,
     pub jump_height: f32,
     pub tac_power: f32,
     pub tac_jump_factor: f32,
@@ -291,6 +296,7 @@ impl Default for CharacterController {
                 ..default()
             },
             max_speed: 100.0,
+            slide_speed: f32::INFINITY,
             jump_height: 1.8,
             tac_power: 0.755,
             tac_jump_factor: 1.0,

@@ -17,7 +17,7 @@ use crate::ledge::{
 };
 use crate::{
     CharacterControllerDerivedProps, CharacterControllerOutput, CharacterControllerState,
-    HeldLedge, MantleOutput, MantleState, input::AccumulatedInput, prelude::*,
+    HeldLedge, MantleOutput, MantleState, TouchingEntity, input::AccumulatedInput, prelude::*,
 };
 
 pub(super) fn plugin(schedule: Interned<dyn ScheduleLabel>) -> impl Fn(&mut App) {
@@ -507,6 +507,7 @@ fn air_move(
     // On its way up to a ledge it is asked to take, it goes round a lip over its head, not into it.
     let climbs =
         craned(ctx.cfg, &ctx.input, Duration::ZERO) || catching(ctx.cfg, &ctx.state, &ctx.input);
+    let came = ctx.velocity.xz().length();
     let rise = ctx.velocity.y;
     let leans = climbs && lean_out(wish_velocity, rise, time, move_and_slide, ctx);
     match leans {
@@ -518,9 +519,23 @@ fn air_move(
     step_move(time, move_and_slide, ctx);
 
     ctx.velocity.0 -= ctx.state.platform_velocity;
+    hold_slide(came, ctx);
     // A lip just over its head holds the jump up while it leans out, and does not end it.
     if leans {
         ctx.velocity.y = rise;
+    }
+}
+
+/// Holds a character on what is too steep to stand on to [`CharacterController::slide_speed`], or
+/// to what it `came` with if that was more (m/s over the ground). All of its speed is held, not
+/// the part over the ground alone: it still goes along the face, and does not press into it.
+fn hold_slide(came: f32, ctx: &mut CtxItem) {
+    let steep =
+        |touch: &TouchingEntity| touch.normal.y > 0.0 && touch.normal.y < ctx.cfg.min_walk_cos;
+    let most = ctx.cfg.slide_speed.max(came);
+    let goes = ctx.velocity.xz().length();
+    if goes > most && ctx.output.touching_entities.iter().any(steep) {
+        ctx.velocity.0 *= most / goes;
     }
 }
 
